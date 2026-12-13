@@ -1,0 +1,58 @@
+name: CI
+on:
+  push:
+    branches:
+      - main
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  # Skip intermediate builds: always.
+  # Cancel intermediate builds: only if it is a pull request build.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/pull/') }}
+jobs:
+  test:
+    name: Julia ${{ matrix.version }} - ${{ matrix.os }} - ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      actions: write   # allow julia-actions/cache to prune old caches
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # >= 1.11 everywhere: the project uses [sources] (CookieHole path dep +
+        # CookieMonster git dep), which Julia 1.10 silently ignores.
+        version:
+          - '1.11'
+          - '1.12'
+        os:
+          - ubuntu-latest
+        arch:
+          - x64
+        include:
+          # macos-latest runners are Apple Silicon, so Julia must be aarch64.
+          - os: macos-latest
+            arch: aarch64
+            version: '1.11'
+          - os: macos-latest
+            arch: aarch64
+            version: '1.12'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+          arch: ${{ matrix.arch }}
+      - uses: julia-actions/cache@v3
+      - uses: julia-actions/julia-buildpkg@v1
+      # Library suite: JSON codec, domain selection, the persist rewrite, the
+      # HMAC helpers, and a full serve/pull round-trip over a loopback socket
+      # with injected cookie I/O (no browser or keyring needed).
+      - uses: julia-actions/julia-runtest@v1
+      # CLI layer: the option-plumbing helpers that run before any socket or key.
+      - name: Test the app (CLI) project
+        run: |
+          julia --project=app -e 'using Pkg; Pkg.instantiate()'
+          julia --project=app app/test/runtests.jl

@@ -1,0 +1,5 @@
+name = "cookiehole"
+
+[application]
+incremental = false
+filter_stdlibs = true
