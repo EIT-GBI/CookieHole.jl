@@ -47,9 +47,18 @@ jobs:
           arch: ${{ matrix.arch }}
       - uses: julia-actions/cache@v3
       - uses: julia-actions/julia-buildpkg@v1
+      # The nsm tests find the binary through COOKIEHOLE_TEST_NSM and skip
+      # themselves when it is unset. The runtest and app steps inherit it.
+      - name: Install nsm
+        run: |
+          set -euo pipefail
+          bash scripts/install-nsm.sh --dir "$RUNNER_TEMP/nsm-bin"
+          echo "COOKIEHOLE_TEST_NSM=$RUNNER_TEMP/nsm-bin/nsm" >> "$GITHUB_ENV"
       # Library suite: JSON codec, domain selection, the persist rewrite, the
-      # HMAC helpers, framing, and a full serve/pull round-trip over a loopback
-      # socket with injected cookie I/O (no browser or keyring needed).
+      # key derivation and payload encryption of the v2 protocol, framing, a
+      # full serve/pull round-trip over a loopback socket with injected cookie
+      # I/O (no browser or keyring needed), and the nsm rendezvous routes
+      # against a broker and publisher on loopback.
       - uses: julia-actions/julia-runtest@v1
       # CLI layer: the option-plumbing helpers that run before any socket or
       # key derivation.

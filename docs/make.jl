@@ -10,12 +10,16 @@ makedocs(
     authors  = "Johannes Blaschke",
     sitename = "CookieHole.jl",
     format   = Documenter.HTML(
-        canonical = "https://eit-gbi.github.io/cookie-hole", edit_link = "main",
-        assets = String[]
+        canonical           = "https://eit-gbi.github.io/CookieHole.jl",
+        edit_link           = "main",
+        assets              = String[],
+        size_threshold_warn = 200 * 1024,
+        size_threshold      = 400 * 1024
     ),
     pages    = [
         "Home"                   => "index.md",
         "Transferring a login"   => "usage.md",
+        "Using nsm"              => "nsm.md",
         "Command-line reference" => "cli.md",
         "Using the library"      => "library.md",
         "Security and protocol"  => "security.md",
@@ -23,4 +27,4 @@ makedocs(
     ]
 )
 
-deploydocs(repo = "github.com/EIT-GBI/cookie-hole", devbranch = "main")
+deploydocs(repo = "github.com/EIT-GBI/CookieHole.jl", devbranch = "main")
