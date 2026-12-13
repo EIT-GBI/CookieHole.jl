@@ -11,11 +11,13 @@ makedocs(
     sitename = "CookieHole.jl",
     format   = Documenter.HTML(
         canonical = "https://eit-gbi.github.io/cookie-hole", edit_link = "main",
-        assets = String[]
+        assets = String[], size_threshold_warn = 200 * 1024,
+        size_threshold = 400 * 1024
     ),
     pages    = [
         "Home"                   => "index.md",
         "Transferring a login"   => "usage.md",
+        "Using nsm"              => "nsm.md",
         "Command-line reference" => "cli.md",
         "Using the library"      => "library.md",
         "Security and protocol"  => "security.md",
