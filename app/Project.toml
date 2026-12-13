@@ -1,6 +1,6 @@
 name = "CookieHoleApp"
 uuid = "368fa0f7-d92d-44a9-a4e2-799f0e8ddbdf"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Johannes Blaschke"]
 
 [deps]
