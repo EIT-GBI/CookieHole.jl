@@ -1,7 +1,7 @@
 # Tests for the CLI layer that do not need a browser, the OS keyring, or a
-# network peer: the option-plumbing helpers (`resolve_token`, `parse_until`)
-# that run before any socket is opened or key derived. The protocol itself is
-# covered by the library's loopback round-trip test.
+# network peer: the option-plumbing helpers (`resolve_token`, `parse_until`,
+# `nothing_if_empty`) that run before any socket is opened or key derived. The
+# protocol itself is covered by the library's loopback round-trip test.
 #
 # Run with:  julia --project=app app/test/runtests.jl
 
@@ -17,12 +17,12 @@ const A = CookieHoleApp
     @testset "resolve_token" begin
         withenv("COOKIEHOLE_TOKEN" => nothing) do
             @test A.resolve_token("explicit", false) == "explicit"
-            @test A.resolve_token("", true) === nothing          # --insecure opts out
+            @test A.resolve_token("", true) === nothing     # --insecure
             @test_throws ErrorException A.resolve_token("", false)
         end
         withenv("COOKIEHOLE_TOKEN" => "from-env") do
-            @test A.resolve_token("", false) == "from-env"       # env fallback
-            @test A.resolve_token("override", false) == "override" # option wins
+            @test A.resolve_token("", false) == "from-env"  # env fallback
+            @test A.resolve_token("set", false) == "set"    # option wins
         end
     end
 

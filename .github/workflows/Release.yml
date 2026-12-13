@@ -4,9 +4,9 @@ name: Release
 # macOS and Linux, on both aarch64 and x86_64, and attach the tarballs to a
 # GitHub Release.
 #
-# Triggers on any `v*` tag, or manually via the Actions tab. On a manual run the
-# binaries are still built and uploaded as workflow artifacts, but no Release is
-# created.
+# Triggers on any `v*` tag, or manually via the Actions tab. On a manual run
+# the binaries are still built and uploaded as workflow artifacts, but no
+# Release is created.
 on:
   push:
     tags:
@@ -41,19 +41,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Julia >= 1.11 is required: the projects use [sources] (CookieHole path
+      # dep + CookieMonster git dep), which 1.10 ignores. The built binary
+      # bundles this runtime.
       - uses: julia-actions/setup-julia@v3
         with:
-          version: '1.12'          # >= 1.11 required: the projects use [sources]
-                                    # (CookieHole path dep + CookieMonster git dep),
-                                    # which 1.10 ignores. The built binary bundles
-                                    # this runtime.
+          version: '1.12'
           arch: ${{ matrix.arch }}
 
       - uses: julia-actions/cache@v3
 
-      # Resolve/download the app project's dependencies. CookieHole is picked up
-      # from the repo root and CookieMonster from GitHub, both via the [sources]
-      # entries in app/Project.toml.
+      # Resolve/download the app project's dependencies. CookieHole is picked
+      # up from the repo root and CookieMonster from GitHub, both via the
+      # [sources] entries in app/Project.toml.
       - name: Instantiate app project
         working-directory: app
         run: julia --project=. -e 'using Pkg; Pkg.instantiate()'
@@ -67,8 +67,10 @@ jobs:
 
       - name: Package tarball
         run: |
-          tar -czf "cookiehole-${{ matrix.asset }}.tar.gz" -C app/build cookiehole
-          shasum -a 256 "cookiehole-${{ matrix.asset }}.tar.gz" > "cookiehole-${{ matrix.asset }}.tar.gz.sha256"
+          set -euo pipefail
+          tarball="cookiehole-${{ matrix.asset }}.tar.gz"
+          tar -czf "$tarball" -C app/build cookiehole
+          shasum -a 256 "$tarball" > "$tarball.sha256"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7

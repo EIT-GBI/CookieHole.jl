@@ -9,6 +9,7 @@ updates:
     directories:
       - "/"
       - "/app"
+      - "/docs"
       - "/test"
     schedule:
       interval: "weekly"

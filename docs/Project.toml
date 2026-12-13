@@ -1,0 +1,11 @@
+[deps]
+CookieHole = "8b0f292a-a634-4484-9518-6c9783fffbc2"
+CookieMonster = "75086921-2357-4d64-a344-adda719f636f"
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+
+[sources]
+CookieHole = {path = ".."}
+CookieMonster = {url = "https://github.com/JBlaschke/CookieMonster.jl", rev = "v0.2.0"}
+
+[compat]
+Documenter = "1"

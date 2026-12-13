@@ -48,11 +48,13 @@ jobs:
       - uses: julia-actions/cache@v3
       - uses: julia-actions/julia-buildpkg@v1
       # Library suite: JSON codec, domain selection, the persist rewrite, the
-      # HMAC helpers, and a full serve/pull round-trip over a loopback socket
-      # with injected cookie I/O (no browser or keyring needed).
+      # HMAC helpers, framing, and a full serve/pull round-trip over a loopback
+      # socket with injected cookie I/O (no browser or keyring needed).
       - uses: julia-actions/julia-runtest@v1
-      # CLI layer: the option-plumbing helpers that run before any socket or key.
+      # CLI layer: the option-plumbing helpers that run before any socket or
+      # key derivation.
       - name: Test the app (CLI) project
         run: |
+          set -euo pipefail
           julia --project=app -e 'using Pkg; Pkg.instantiate()'
           julia --project=app app/test/runtests.jl

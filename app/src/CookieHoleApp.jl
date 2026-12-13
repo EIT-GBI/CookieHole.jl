@@ -1,3 +1,11 @@
+"""
+    CookieHoleApp
+
+The `cookiehole` command-line interface: a thin Comonicon wrapper that maps the
+`serve` and `pull` subcommands onto [`CookieHole.serve`](@ref) and
+[`CookieHole.pull`](@ref). PackageCompiler builds it into a standalone binary
+(see `deps/build.jl`).
+"""
 module CookieHoleApp
 
 using CookieHole
@@ -8,37 +16,49 @@ using Dates
 # Shared option handling.
 #
 
-# Resolve the shared secret: the --token option, else the COOKIEHOLE_TOKEN
-# environment variable. An empty result is refused unless --insecure is given,
-# so a transfer is authenticated by default.
+"""
+    resolve_token(token, insecure) -> Union{String, Nothing}
+
+Resolve the shared secret: the `--token` option, else the `COOKIEHOLE_TOKEN`
+environment variable. An empty result is refused unless `insecure` is set, in
+which case `nothing` (no authentication) is returned; so a transfer is
+authenticated by default.
+"""
 function resolve_token(token::String, insecure::Bool)
     t = isempty(token) ? get(ENV, "COOKIEHOLE_TOKEN", "") : token
-    if isempty(t)
-        insecure || error(
-            "no shared token: pass --token, set COOKIEHOLE_TOKEN, or pass " *
-            "--insecure to disable authentication (only safe on a trusted, " *
-            "same-user loopback)."
-        )
-        return nothing
-    end
-    return t
+    isempty(t) || return t
+    insecure || error(
+        "no shared token: pass --token, set COOKIEHOLE_TOKEN, or pass " *
+        "--insecure to disable authentication (only safe on a trusted, " *
+        "same-user loopback)."
+    )
+    return nothing
 end
 
-# Parse an ISO 8601 timestamp (with or without a trailing Z) for --persist-until.
+"""
+    parse_until(s) -> Union{DateTime, Nothing}
+
+Parse the `--persist-until` value, an ISO 8601 timestamp with or without a
+trailing `Z`; an empty string means "use the default" and gives `nothing`.
+"""
 function parse_until(s::String)
     isempty(s) && return nothing
-    s2 = endswith(s, "Z") ? s[1:end-1] : s
-    dt = tryparse(DateTime, s2)
+    dt = tryparse(DateTime, endswith(s, "Z") ? s[1:end-1] : s)
     dt === nothing && error(
         "could not parse --persist-until \"$s\"; use e.g. 2030-01-01T00:00:00"
     )
     return dt
 end
 
+"""
+    nothing_if_empty(s) -> Union{String, Nothing}
+
+Map an unset string option (`""`) to `nothing`, the library's "use the default".
+"""
 nothing_if_empty(s::String) = isempty(s) ? nothing : s
 
 #______________________________________________________________________________
-# `cookiehole serve` — run on the source machine (A).
+# `cookiehole serve`: run on the source machine (A).
 #
 
 """
@@ -50,14 +70,14 @@ browser's restart.
 
 Set up the tunnel yourself, e.g. from the consumer (B):
 
-    ssh -N -L 9777:127.0.0.1:9777 you@source-host
+    ssh -N -o ExitOnForwardFailure=yes -L 9777:127.0.0.1:9777 you@source-host
 
 then run `cookiehole serve` here and `cookiehole pull` there. Be logged in to
 the site in this machine's browser first.
 
 # Arguments
 
-- `browser`: which browser to read — chrome, chromium, or brave (default brave).
+- `browser`: which browser to read: chrome, chromium, or brave (default brave).
 
 # Options
 
@@ -80,21 +100,23 @@ the site in this machine's browser first.
 @cast function serve(
             browser::String = "brave";
             address::String = "127.0.0.1", port::Int = CookieHole.DEFAULT_PORT,
-            domain::String = "", token::String = "", profile::String = "Default",
-            base::String = "", persist_until::String = "",
+            domain::String = "", token::String = "",
+            profile::String = "Default", base::String = "",
+            persist_until::String = "",
             insecure::Bool = false, keep_serving::Bool = false
         )
     tok = resolve_token(token, insecure)
-    CookieHole.serve(browser;
-        address = address, port = port, token = tok, domain = domain,
-        profile = profile, base = nothing_if_empty(base),
-        persist_until = parse_until(persist_until), once = !keep_serving,
+    CookieHole.serve(
+        browser;
+        address, port, token = tok, domain, profile,
+        base = nothing_if_empty(base),
+        persist_until = parse_until(persist_until), once = !keep_serving
     )
     return 0
 end
 
 #______________________________________________________________________________
-# `cookiehole pull` — run on the consumer machine (B).
+# `cookiehole pull`: run on the consumer machine (B).
 #
 
 """
@@ -109,7 +131,7 @@ override with --allow-running).
 
 # Arguments
 
-- `browser`: which browser to write — chrome, chromium, or brave (default brave).
+- `browser`: which browser to write: chrome, chromium, or brave (default brave).
 
 # Options
 
@@ -133,23 +155,27 @@ override with --allow-running).
 @cast function pull(
             browser::String = "brave";
             host::String = "127.0.0.1", port::Int = CookieHole.DEFAULT_PORT,
-            domain::String = "", token::String = "", profile::String = "Default",
-            base::String = "", keep_session::Bool = false,
-            allow_running::Bool = false, no_backup::Bool = false,
-            dry_run::Bool = false, insecure::Bool = false
+            domain::String = "", token::String = "",
+            profile::String = "Default", base::String = "",
+            keep_session::Bool = false, allow_running::Bool = false,
+            no_backup::Bool = false, dry_run::Bool = false,
+            insecure::Bool = false
         )
     tok = resolve_token(token, insecure)
-    CookieHole.pull(browser;
-        host = host, port = port, token = tok, domain = domain,
-        profile = profile, base = nothing_if_empty(base),
-        persist = !keep_session, allow_running = allow_running,
-        backup = !no_backup, dry_run = dry_run,
+    CookieHole.pull(
+        browser;
+        host, port, token = tok, domain, profile,
+        base = nothing_if_empty(base), persist = !keep_session,
+        allow_running, backup = !no_backup, dry_run
     )
     return 0
 end
 
 """
-Transfer a site's live browser cookies between machines over an SSH tunnel you set up — `serve` on the source, `pull` on the consumer — re-encrypting them for the destination browser's keyring (built on CookieMonster, so a macOS source and a Linux consumer interoperate).
+Transfer a site's live browser cookies between machines over an SSH tunnel you
+set up (`serve` on the source, `pull` on the consumer), re-encrypting them for
+the destination browser's keyring. Built on CookieMonster, so a macOS source
+and a Linux consumer interoperate.
 """
 Comonicon.@main
 
