@@ -1,7 +1,7 @@
 # CookieHole
 
-[![CI](https://github.com/EIT-GBI/cookie-hole/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/EIT-GBI/cookie-hole/actions/workflows/CI.yml?query=branch%3Amain)
-[![Docs](https://img.shields.io/badge/docs-dev-blue.svg)](https://eit-gbi.github.io/cookie-hole/dev/)
+[![CI](https://github.com/EIT-GBI/CookieHole.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/EIT-GBI/CookieHole.jl/actions/workflows/CI.yml?query=branch%3Amain)
+[![Docs](https://img.shields.io/badge/docs-dev-blue.svg)](https://eit-gbi.github.io/CookieHole.jl/dev/)
 
 CookieHole copies a website's **live browser cookies from one machine to
 another** over an encrypted connection. Sign in once in the browser on your
@@ -17,7 +17,7 @@ supported.
 > Cookies are credentials. Only move your own cookies, between your own
 > machines, over a connection you control.
 
-**[Read the documentation](https://eit-gbi.github.io/cookie-hole/dev/)** for a
+**[Read the documentation](https://eit-gbi.github.io/CookieHole.jl/dev/)** for a
 step-by-step guide, the command reference, the Julia API, and the security
 model.
 
@@ -25,7 +25,7 @@ model.
 
 Download the tarball for your platform (`macos-aarch64`, `macos-x86_64`,
 `linux-aarch64`, `linux-x86_64`) from the
-[Releases](https://github.com/EIT-GBI/cookie-hole/releases) page. It needs no
+[Releases](https://github.com/EIT-GBI/CookieHole.jl/releases) page. It needs no
 Julia.
 
 ```bash
@@ -83,7 +83,7 @@ B must prove it knows the token before any cookie is read, and the payload is
 encrypted and authenticated with keys derived from it. The broker never sees
 the cookies. CookieHole refuses to serve without a domain filter and without a
 token of at least 16 characters. See the
-[security page](https://eit-gbi.github.io/cookie-hole/dev/security/).
+[security page](https://eit-gbi.github.io/CookieHole.jl/dev/security/).
 
 ## Developing
 

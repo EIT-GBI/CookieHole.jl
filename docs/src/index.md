@@ -82,7 +82,7 @@ machines (see [Installing nsm](@ref)); the SSH route does not.
 ### Prebuilt binary
 
 Download the `cookiehole` tarball for your platform from the
-[Releases](https://github.com/EIT-GBI/cookie-hole/releases) page. Four builds
+[Releases](https://github.com/EIT-GBI/CookieHole.jl/releases) page. Four builds
 are published: `macos-aarch64`, `macos-x86_64`, `linux-aarch64`, and
 `linux-x86_64`. They are self-contained; Julia is not needed.
 
@@ -103,7 +103,7 @@ CookieHole (Julia 1.11 or later):
 ```julia
 using Pkg
 Pkg.add(url = "https://github.com/JBlaschke/CookieMonster.jl", rev = "v0.2.0")
-Pkg.add(url = "https://github.com/EIT-GBI/cookie-hole")
+Pkg.add(url = "https://github.com/EIT-GBI/CookieHole.jl")
 ```
 
 See [Using the library](@ref) for calling [`serve`](@ref) and [`pull`](@ref)
