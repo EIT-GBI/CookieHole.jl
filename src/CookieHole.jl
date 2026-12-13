@@ -1,8 +1,8 @@
 """
     CookieHole
 
-Transfer a site's live browser cookies from one machine to another over a
-user-provided SSH tunnel, re-encrypting them for the destination browser.
+Transfer a site's live browser cookies from one machine to another,
+re-encrypting them for the destination browser.
 
 CookieHole is a thin, authenticated transport built on
 [CookieMonster](https://github.com/JBlaschke/CookieMonster.jl): the **source**
@@ -11,27 +11,41 @@ machine (B) writes and re-encrypts them with CookieMonster, and this package
 moves them across. A macOS-to-Linux move works, because each side encrypts for
 its own browser's keyring.
 
-Two roles share one TCP connection, which the user tunnels with `ssh`:
+Two roles share one TCP connection:
 
 - [`serve`](@ref) runs on the source (A). It reads the requested domains'
   cookies, optionally rewrites session cookies (`expires === nothing`) to a
   future expiry so they persist across a browser restart, authenticates the
   consumer, and sends the cookies.
-- [`pull`](@ref) runs on the consumer (B). It connects (through the tunnel),
-  authenticates, receives the cookies, and writes them into the browser.
+- [`pull`](@ref) runs on the consumer (B). It connects, authenticates, receives
+  the cookies, and writes them into the browser.
 
-The user is responsible for three things CookieHole deliberately does not do:
-set up the SSH tunnel, be logged in on A, and quit/restart the browser on B.
+They find each other by one of two routes:
+
+- **nsm** (preferred): both sides talk to an
+  [nsm](https://github.com/JBlaschke/nsm_rs) broker, which pairs them by a key
+  derived from the shared token and tells B where A listens. Use `broker` on
+  both sides for a broker that is already running, or `start_broker` on A to
+  have `serve` start one. The `nsm` binary must be installed; the broker only
+  introduces the two sides and never carries the cookies.
+- **Direct**: `serve` binds loopback and the user bridges A and B with an SSH
+  tunnel, which `pull` connects through.
+
+The user is responsible for what CookieHole deliberately does not do: be logged
+in on A, quit/restart the browser on B and, on the direct route, set up the SSH
+tunnel.
 
 # Security
 
-The payload is live session material. The connection is expected to ride inside
-an SSH tunnel (so it is already encrypted and endpoint-authenticated), but
-CookieHole still requires a shared `token`: the consumer proves knowledge of it
-via an HMAC-SHA256 challenge/response before any cookie is read, and the source
-MACs the cookie payload so the consumer can detect tampering or an impostor on
-the local forwarded port. A domain filter is mandatory: CookieHole refuses to
-serve the whole cookie jar.
+The payload is live session material. Protocol v2 does not rely on the
+transport: both sides contribute a random nonce, and session keys are derived
+from the shared `token` and both nonces. The consumer proves knowledge of the
+token (an HMAC over its request) before any cookie is read, the payload travels
+encrypted (AES-256-CBC) and MAC'd (encrypt-then-MAC, verified before
+decrypting), and the consumer's final acknowledgement tells the source whether
+the transfer really happened. Tokens must be at least
+[`MIN_TOKEN_LENGTH`](@ref) characters; make one with [`generate_token`](@ref).
+A domain filter is mandatory: CookieHole refuses to serve the whole cookie jar.
 """
 module CookieHole
 
@@ -46,7 +60,20 @@ export serve, pull
 """
 Version of the wire protocol, announced in the source's opening challenge.
 """
-const PROTO = 1
+const PROTO = 2
+
+"""
+Shortest shared token, in characters, that [`token_key`](@ref) accepts. Shorter
+non-empty tokens are refused; an empty token (no secret) is only reachable via
+the CLI's `--insecure`.
+"""
+const MIN_TOKEN_LENGTH = 16
+
+"""
+Seconds a single connection may take in [`serve`](@ref) before it is dropped, so
+that a stalled peer cannot block the source.
+"""
+const CONNECTION_TIMEOUT = 60
 
 """
 Largest frame, in bytes, either side will send or accept (64 MiB): generous for
@@ -58,6 +85,18 @@ const MAX_FRAME = 64 * 1024 * 1024
 TCP port [`serve`](@ref) listens on and [`pull`](@ref) connects to by default.
 """
 const DEFAULT_PORT = 9777
+
+"""
+Seconds [`pull`](@ref) waits for a TCP connection to the address an nsm broker
+handed out, before treating it as dead.
+"""
+const CONNECT_TIMEOUT = 10
+
+"""
+Seconds [`pull`](@ref) waits before claiming again after a failed connection on
+the nsm route.
+"""
+const RETRY_DELAY = 2
 
 #______________________________________________________________________________
 # Minimal JSON codec.
@@ -640,7 +679,7 @@ function persist_sessions(cookies, until::DateTime)
 end
 
 #______________________________________________________________________________
-# Authentication helpers (HMAC-SHA256 challenge/response).
+# Keys, tokens and the payload cipher (protocol v2).
 #
 
 """
@@ -685,24 +724,6 @@ function verify_mac(mac_hex, expected::Vector{UInt8})
 end
 
 """
-    mac_hex(key, msg) -> String
-
-The hex-encoded HMAC-SHA256 of `msg` under `key`, or `""` when `key` is
-`nothing` (authentication disabled).
-"""
-mac_hex(key, msg::Vector{UInt8}) =
-    key === nothing ? "" : bytes2hex(hmac_sha256(key, msg))
-
-"""
-    authenticated(key, mac, msg) -> Bool
-
-Whether the hex-encoded `mac` is the HMAC of `msg` under `key`. Always `true`
-when `key` is `nothing` (authentication disabled).
-"""
-authenticated(key, mac, msg::Vector{UInt8}) =
-    key === nothing || verify_mac(mac, hmac_sha256(key, msg))
-
-"""
     random_nonce(n = 32) -> Vector{UInt8}
 
 `n` bytes from the operating system's cryptographic random source.
@@ -710,16 +731,145 @@ authenticated(key, mac, msg::Vector{UInt8}) =
 random_nonce(n::Integer = 32) = rand(RandomDevice(), UInt8, n)
 
 """
-    token_key(token) -> Union{Vector{UInt8}, Nothing}
+    generate_token() -> String
 
-The HMAC key for a shared `token`, or `nothing` (no authentication) when the
-token is `nothing` or empty. Deciding whether `nothing` is acceptable is left to
-the caller; the CLI refuses it unless given `--insecure`.
+A fresh shared token: 32 bytes from the operating system's cryptographic random
+source, as 64 hex characters.
+"""
+generate_token() = bytes2hex(random_nonce(32))
+
+"""
+    token_key(token) -> Vector{UInt8}
+
+The secret bytes for a shared `token`. `nothing` or `""` means no token and
+gives an empty secret (the protocol still runs, but nothing is secret; the CLI
+allows this only with `--insecure`). A non-empty token shorter than
+[`MIN_TOKEN_LENGTH`](@ref) characters throws an `ArgumentError`.
 """
 function token_key(token::AbstractString)
-    return isempty(token) ? nothing : Vector{UInt8}(token)
+    isempty(token) && return UInt8[]
+    if length(token) < MIN_TOKEN_LENGTH
+        throw(ArgumentError(
+            "token is shorter than $MIN_TOKEN_LENGTH characters; " *
+            "generate a strong one with `cookiehole token`"
+        ))
+    end
+    return Vector{UInt8}(token)
 end
-token_key(::Nothing) = nothing
+token_key(::Nothing) = UInt8[]
+
+"""
+    derive_keys(secret, ns, nc) -> NamedTuple
+
+The session keys for one connection, from the shared `secret` (see
+[`token_key`](@ref)), the source nonce `ns` and the consumer nonce `nc`:
+`master = HMAC(secret, "cookiehole v2" || ns || nc)`, then `auth`, `enc` and
+`mac` are `HMAC(master, label)` for the labels `"auth"`, `"enc"` and `"mac"`.
+Every key is 32 bytes.
+"""
+function derive_keys(
+            secret::Vector{UInt8}, ns::Vector{UInt8}, nc::Vector{UInt8}
+        )
+    master = hmac_sha256(secret, vcat(Vector{UInt8}("cookiehole v2"), ns, nc))
+    return (
+        auth = hmac_sha256(master, Vector{UInt8}("auth")),
+        enc  = hmac_sha256(master, Vector{UInt8}("enc")),
+        mac  = hmac_sha256(master, Vector{UInt8}("mac"))
+    )
+end
+
+"""
+    request_mac(keys, domain, persist) -> Vector{UInt8}
+
+The consumer's proof of the token, covering its request: the HMAC under
+`keys.auth` of `"request" || 0x00 || domain || 0x00 || P`, where `domain` is the
+comma-joined domain string exactly as sent and `P` is `"1"` if `persist` else
+`"0"`.
+"""
+function request_mac(keys, domain::AbstractString, persist::Bool)
+    msg = vcat(
+        Vector{UInt8}("request"), 0x00, Vector{UInt8}(domain), 0x00,
+        Vector{UInt8}(persist ? "1" : "0")
+    )
+    return hmac_sha256(keys.auth, msg)
+end
+
+"""
+    ack_mac(keys, written, dry_run) -> Vector{UInt8}
+
+The MAC on the consumer's final acknowledgement: the HMAC under `keys.auth` of
+`"ack" || 0x00 || written || 0x00 || D`, where `written` is in decimal and `D`
+is `"1"` for a dry run, else `"0"`.
+"""
+function ack_mac(keys, written::Integer, dry_run::Bool)
+    msg = vcat(
+        Vector{UInt8}("ack"), 0x00, Vector{UInt8}(string(written)), 0x00,
+        Vector{UInt8}(dry_run ? "1" : "0")
+    )
+    return hmac_sha256(keys.auth, msg)
+end
+
+"""
+    pkcs7pad(data, block = 16) -> Vector{UInt8}
+
+`data` followed by PKCS#7 padding to a multiple of `block` bytes: always at
+least one byte, each holding the padding length.
+"""
+function pkcs7pad(data::AbstractVector{UInt8}, block::Integer = 16)
+    n = block - length(data) % block
+    return vcat(data, fill(UInt8(n), n))
+end
+
+"""
+    pkcs7unpad(data, block = 16) -> Vector{UInt8}
+
+Strip the PKCS#7 padding that [`pkcs7pad`](@ref) added. Strict: throws unless
+`data` is a non-empty multiple of `block` bytes ending in `n` bytes that all
+equal `n`, with `1 <= n <= block`.
+"""
+function pkcs7unpad(data::AbstractVector{UInt8}, block::Integer = 16)
+    len = length(data)
+    (len > 0 && len % block == 0) || error("invalid padding: bad length")
+    n = Int(data[end])
+    (1 <= n <= block) || error("invalid padding: bad pad byte")
+    for i in (len - n + 1):len
+        data[i] == n || error("invalid padding: inconsistent pad bytes")
+    end
+    return Vector{UInt8}(data[1:len - n])
+end
+
+"""
+    encrypt_payload(keys, payload) -> NamedTuple
+
+Encrypt-then-MAC: a fresh random 16-byte `iv`, the ciphertext `ct` of the
+PKCS#7-padded `payload` under AES-256-CBC with `keys.enc`, and `mac`, the HMAC
+under `keys.mac` of `iv || ct`. Returns `(iv, ct, mac)` as raw bytes.
+"""
+function encrypt_payload(keys, payload::Vector{UInt8})
+    iv  = random_nonce(16)
+    ct  = encrypt(Encryptor("AES256", keys.enc), :CBC, iv, pkcs7pad(payload))
+    mac = hmac_sha256(keys.mac, vcat(iv, ct))
+    return (; iv, ct, mac)
+end
+
+"""
+    decrypt_payload(keys, iv, ct, mac) -> Vector{UInt8}
+
+Reverse [`encrypt_payload`](@ref). The hex-encoded `mac` is verified over
+`iv || ct` in constant time *before* anything is decrypted; a mismatch (or a
+malformed `iv`) throws. The padding is then stripped strictly.
+"""
+function decrypt_payload(
+            keys, iv::Vector{UInt8}, ct::Vector{UInt8}, mac
+        )
+    expected = hmac_sha256(keys.mac, vcat(iv, ct))
+    if !verify_mac(mac, expected)
+        error("response authentication failed (payload MAC mismatch)")
+    end
+    length(iv) == 16 || error("malformed iv from source")
+    pt = decrypt(Decryptor("AES256", keys.enc), :CBC, iv, ct)
+    return pkcs7unpad(pt)
+end
 
 #______________________________________________________________________________
 # Framing: a 4-byte big-endian length prefix, then that many bytes.
@@ -799,131 +949,400 @@ function default_writer(
     return write_cookies(browser, cookies; profile, base, allow_running, backup)
 end
 
+"""
+    default_running(browser; base) -> Bool
+
+The running-browser check [`pull`](@ref) uses unless given another:
+CookieMonster's `browser_running`.
+"""
+function default_running(browser; base)
+    return CookieMonster.browser_running(browser; base)
+end
+
+#______________________________________________________________________________
+# Deadlines (timers that close a socket, since accept and read block).
+#
+
+"""
+    deadline(action, seconds) -> Union{Timer, Nothing}
+
+A `Timer` that calls `action()` after `seconds`, or `nothing` (no deadline) when
+`seconds` is `nothing` or not positive. Release it with
+[`cancel_deadline`](@ref).
+"""
+function deadline(action::Function, seconds)
+    (seconds === nothing || seconds <= 0) && return nothing
+    return Timer(_ -> action(), seconds)
+end
+
+"""
+    cancel_deadline(timer)
+
+Close a timer made by [`deadline`](@ref); `nothing` is ignored.
+"""
+cancel_deadline(::Nothing) = nothing
+cancel_deadline(timer::Timer) = close(timer)
+
+include("nsm.jl")
+
 #______________________________________________________________________________
 # serve: the source side (machine A).
 #
 
 """
-    serve(browser = "brave"; kwargs...) -> Nothing
+    serve(browser = "brave"; kwargs...) -> Int
 
 Run the **source** side on machine A: read the requested domains' cookies with
-CookieMonster, authenticate a connecting consumer, and send the cookies.
+CookieMonster, authenticate a connecting consumer, and send the cookies
+encrypted. Returns the number of cookies the consumer reported writing in the
+first successful transfer (a dry-run pull does not count).
 
-Binds `127.0.0.1` by default; the user bridges A and B with an SSH tunnel, so
-the socket only ever needs to be reachable on loopback. Handles one consumer and
-returns, unless `once = false`. A failed connection (bad token, no domain
-filter, unreadable cookie store) is logged and refused; it does not throw.
+There are two routes to the consumer:
+
+- **Direct** (neither `broker` nor `start_broker`): bind `address:port`
+  (`127.0.0.1` by default) and let the user bridge A and B with an SSH tunnel,
+  so the socket only ever needs to be reachable on loopback.
+- **nsm** (`broker` or `start_broker`): bind `address:port`, publish the bound
+  port to an [nsm](https://github.com/JBlaschke/nsm_rs) broker under a key
+  derived from the token, and wait for [`pull`](@ref) to claim it. The broker
+  only tells the consumer where to connect; the cookies never pass through it.
+  This route needs a token, since the key derives from it. The publisher (and a
+  broker started with `start_broker`) is stopped when `serve` ends, however it
+  ends.
+
+Connections are handled one at a time, and a bad one (failed authentication,
+garbage, early close, protocol mismatch, no domain filter, unreadable cookie
+store) is logged and dropped: it never ends `serve`. Throws if no consumer
+completes a transfer within `timeout` seconds.
 
 # Keyword arguments
-- `address` (`"127.0.0.1"`), `port` (`$DEFAULT_PORT`): where to listen.
-- `token` (`nothing`): shared secret; the consumer must prove knowledge of it.
-  `nothing` disables authentication (loopback/testing only).
+- `address` (`nothing`), `port` (`$DEFAULT_PORT`): where to listen. The default
+  address is `127.0.0.1` for the direct route; with `broker` it is the local
+  address that reaches the broker, and with `start_broker` the host's only
+  non-loopback IPv4 address (an error lists the candidates when there is not
+  exactly one).
+- `broker` (`nothing`): `"host:port"` of a running nsm broker to publish to. It
+  is probed first, and `serve` fails at once if none answers.
+- `start_broker` (`false`): start an nsm broker on `address:broker_port` and
+  publish to it. The line to run on the consumer is logged; the token is not.
+  Exclusive with `broker`.
+- `broker_port` (`$DEFAULT_BROKER_PORT`): the port a started broker listens on.
+- `nsm` (`"nsm"`): the nsm binary to run.
+- `token` (`nothing`): shared secret, at least [`MIN_TOKEN_LENGTH`](@ref)
+  characters (see [`generate_token`](@ref)). `nothing` or `""` runs the direct
+  route with an empty secret: no authentication, no confidentiality.
 - `domain` (`String[]`): the source's allowlist (comma-separated string or
   vector). Combined with the consumer's request; see [`select_cookies`](@ref).
 - `persist_until` (`nothing`): the `DateTime` session cookies are rewritten to
   when the consumer asks to persist them; defaults to one year out.
 - `profile` (`"Default"`), `base` (`nothing`): passed to `read_cookies`.
-- `once` (`true`): serve a single consumer, then stop.
+- `once` (`true`): stop after the first successful transfer. With `false`, keep
+  serving until `timeout` (then return the last count, or 0).
+- `timeout` (`600`): seconds to wait for a successful transfer; `0` or `nothing`
+  waits forever.
+- `connection_timeout` ([`CONNECTION_TIMEOUT`](@ref)): seconds one connection
+  may take before it is dropped.
 - `reader` ([`default_reader`](@ref)): the cookie reader, called as
   `reader(browser; profile, domain, base)`; an injection point for testing.
 - `server` (`nothing`): an already-listening `TCPServer` to use instead of
   binding one (lets a caller choose an ephemeral port deterministically). It is
-  left open on return.
+  left open on return, except that the `timeout` closes it, as does the caller
+  closing it to stop `serve`.
 - `log` (`stderr`): where progress lines go.
 
 # Example
 ```julia
 using CookieHole
 serve("brave"; token = ENV["COOKIEHOLE_TOKEN"], domain = "example.com")
+serve(
+    "brave"; token = ENV["COOKIEHOLE_TOKEN"], domain = "example.com",
+    start_broker = true
+)
 ```
 """
 function serve(
             browser::AbstractString = "brave";
-            address::AbstractString = "127.0.0.1", port::Integer = DEFAULT_PORT,
+            address::Union{Nothing,AbstractString} = nothing,
+            port::Integer = DEFAULT_PORT,
             token = nothing, domain = String[], once::Bool = true,
             persist_until::Union{Nothing,DateTime} = nothing,
             profile = "Default", base = nothing,
+            timeout::Union{Nothing,Real} = 600,
+            connection_timeout::Union{Nothing,Real} = CONNECTION_TIMEOUT,
+            broker::Union{Nothing,AbstractString} = nothing,
+            start_broker::Bool = false,
+            broker_port::Integer = DEFAULT_BROKER_PORT,
+            nsm::AbstractString = "nsm",
             reader = default_reader, server = nothing, log::IO = stderr
         )
-    key   = token_key(token)
-    allow = as_domain_vec(domain)
-    until = something(persist_until, now(UTC) + Year(1))
-    srv   = server === nothing ? listen(getaddrinfo(address), port) : server
+    secret  = token_key(token)
+    allow   = as_domain_vec(domain)
+    until   = something(persist_until, now(UTC) + Year(1))
+    via_nsm = broker !== nothing || start_broker
+    if broker !== nothing && start_broker
+        throw(ArgumentError("pass either broker or start_broker, not both"))
+    end
+    if via_nsm && isempty(secret)
+        throw(ArgumentError(
+            "the nsm route needs a token: its rendezvous key derives from it"
+        ))
+    end
 
-    addr, bound = getsockname(srv)
-    auth = key === nothing ? " (NO AUTH)" : ""
-    mode = once ? "" : " (persistent)"
-    println(
-        log, "cookiehole: serving $browser cookies on $addr:$bound", auth, mode
-    )
+    srv       = nothing
+    broker_at = broker
+    broker_p  = nothing
+    publisher = nothing
+    try
+        if broker !== nothing
+            local_ip = probe_broker(broker)
+            addr     = address === nothing ? string(local_ip) : address
+        elseif start_broker
+            picked    = address === nothing ? pick_local_address() : address
+            addr      = string(picked)
+            broker_p  = CookieHole.start_broker(addr, broker_port; nsm)
+            broker_at = join_hostport(addr, broker_port)
+            println(
+                log, "cookiehole: started an nsm broker on $broker_at; ",
+                "on the consumer run:"
+            )
+            println(log, "    cookiehole pull $browser --broker $broker_at")
+        else
+            addr = address === nothing ? "127.0.0.1" : address
+        end
+
+        srv = server === nothing ? listen(getaddrinfo(addr), port) : server
+        bound_addr, bound = getsockname(srv)
+        auth = isempty(secret) ? " (NO AUTH)" : ""
+        mode = once ? "" : " (persistent)"
+        println(
+            log, "cookiehole: serving $browser cookies on $bound_addr:$bound",
+            auth, mode
+        )
+        if via_nsm
+            publisher = publish(
+                broker_at, bound, rendezvous_key(token), addr; nsm
+            )
+            println(
+                log, "cookiehole: published ", join_hostport(addr, bound),
+                " on nsm broker $broker_at; waiting for the consumer"
+            )
+        end
+        # A redirected stderr is buffered; the consumer's line must show now.
+        flush(log)
+        return serve_loop(
+            srv, timeout, connection_timeout, once, log,
+            browser, secret, allow, until, profile, base, reader
+        )
+    finally
+        publisher === nothing || stop!(publisher)
+        broker_p === nothing || stop!(broker_p)
+        server === nothing && srv !== nothing && close(srv)
+    end
+end
+
+"""
+    serve_loop(
+        srv, timeout, connection_timeout, once, log,
+        browser, secret, allow, until, profile, base, reader
+    ) -> Int
+
+The accept loop shared by both routes of [`serve`](@ref): accept connections on
+`srv` one at a time and run each through [`serve_guarded`](@ref). Returns the
+number of cookies reported by the first successful transfer (the last one when
+`once` is false), after which `once` ends the loop. A `timeout` (seconds; `0` or
+`nothing` for none) closes `srv`; the loop then throws when no transfer
+succeeded, or with `once` false returns the last count (or 0). Leaves `srv` to
+the caller to close.
+"""
+function serve_loop(
+            srv, timeout, connection_timeout, once, log,
+            browser, secret, allow, until, profile, base, reader
+        )
+    timed_out = Ref(false)
+    limit     = deadline(timeout) do
+        timed_out[] = true
+        close(srv)
+    end
+    count = nothing
     try
         while true
-            conn = accept(srv)
-            try
-                handle_connection(
-                    conn, browser, key, allow, until, profile, base, reader, log
-                )
+            conn = try
+                accept(srv)
             catch err
-                println(log, "cookiehole: connection error: ", err)
-            finally
-                close(conn)
+                err isa InterruptException && rethrow()
+                isopen(srv) || break
+                why = sprint(showerror, err)
+                println(log, "cookiehole: accept error: ", why)
+                flush(log)
+                sleep(0.1)
+                continue
             end
-            once && break
+            n = serve_guarded(
+                conn, connection_timeout, log,
+                browser, secret, allow, until, profile, base, reader
+            )
+            flush(log)
+            if n !== nothing
+                count = n
+                once && break
+            end
+            timed_out[] && break
         end
     finally
-        server === nothing && close(srv)
+        cancel_deadline(limit)
     end
+
+    if count === nothing
+        once || return 0
+        reason = timed_out[] ? "within $timeout s" : "before the server closed"
+        error("no consumer completed a transfer ", reason)
+    end
+    return count
+end
+
+"""
+    serve_guarded(
+        conn, limit, log, browser, secret, allow, until, profile, base, reader
+    ) -> Union{Int, Nothing}
+
+Run [`serve_connection`](@ref) on `conn` under a `limit`-second deadline (see
+[`deadline`](@ref)), then close `conn`. Any error, including a timeout, is
+logged and gives `nothing`; only an `InterruptException` propagates.
+"""
+function serve_guarded(
+            conn, limit, log, browser, secret, allow, until, profile, base,
+            reader
+        )
+    expired = Ref(false)
+    guard   = deadline(limit) do
+        expired[] = true
+        close(conn)
+    end
+    try
+        return serve_connection(
+            conn, browser, secret, allow, until, profile, base, reader, log
+        )
+    catch err
+        err isa InterruptException && rethrow()
+        why = expired[] ? "timed out after $limit s" : sprint(showerror, err)
+        println(log, "cookiehole: connection error: ", why)
+        return nothing
+    finally
+        cancel_deadline(guard)
+        close(conn)
+    end
+end
+
+"""
+    refuse(conn, log, reason)
+
+Tell the consumer, with an unauthenticated `{"ok": false, "error": reason}`,
+that its request is refused, and log it.
+"""
+function refuse(conn, log::IO, reason::AbstractString)
+    send_json(conn, Dict("ok" => false, "error" => reason))
+    println(log, "cookiehole: refused: ", reason)
     return nothing
 end
 
 """
-    handle_connection(
-        conn, browser, key, allow, until, profile, base, reader, log
-    )
+    read_ack(conn, keys) -> NamedTuple
 
-Run the source's half of the protocol on one accepted connection: send a fresh
-nonce, check the consumer's MAC of it, select (and, if asked, persist) the
-cookies, and send them with a MAC binding the payload to the nonce. Refusals
-are sent to the consumer as `{"ok": false, "error": ...}` and logged.
+Receive the consumer's final acknowledgement and check it: it must be a success
+(`ok`) with an integer `written`, a Boolean `dry_run` and a valid MAC (see
+[`ack_mac`](@ref)). Returns `(written, dry_run)`; throws otherwise.
 """
-function handle_connection(
-            conn, browser, key, allow, until, profile, base, reader, log
+function read_ack(conn, keys)
+    ack = recv_json(conn)
+    ack isa AbstractDict || error("malformed acknowledgement")
+    if get(ack, "ok", false) !== true
+        error("consumer reported failure: ", get(ack, "error", "unknown error"))
+    end
+    written = get(ack, "written", nothing)
+    dry_run = get(ack, "dry_run", nothing)
+    (written isa Integer && dry_run isa Bool) ||
+        error("malformed acknowledgement")
+    if !verify_mac(get(ack, "mac", ""), ack_mac(keys, written, dry_run))
+        error("acknowledgement authentication failed")
+    end
+    return (; written = Int(written), dry_run)
+end
+
+"""
+    serve_connection(
+        conn, browser, secret, allow, until, profile, base, reader, log
+    ) -> Union{Int, Nothing}
+
+Run the source's half of protocol v2 on one connection: send the challenge
+(protocol version and a fresh nonce), validate the consumer's request and its
+MAC, select (and, if asked, persist) the cookies, send them encrypted, and read
+the acknowledgement. Returns the number of cookies the consumer reported
+writing when it acknowledged a real (non-dry-run) transfer with a valid MAC,
+and `nothing` otherwise: a refused request, a dry run, a failure or invalid
+acknowledgement. Refusals go to the consumer as `{"ok": false, "error": ...}`
+and are logged. Does not close `conn`; I/O errors (the peer vanishing, bad
+JSON) propagate to the caller.
+"""
+function serve_connection(
+            conn, browser, secret, allow, until, profile, base, reader, log
         )
-    nonce = random_nonce()
-    send_json(conn, Dict("proto" => PROTO, "nonce" => bytes2hex(nonce)))
+    ns = random_nonce()
+    send_json(conn, Dict("proto" => PROTO, "nonce" => bytes2hex(ns)))
 
     req = recv_json(conn)
-    req isa AbstractDict || error("malformed request from consumer")
-
-    if !authenticated(key, get(req, "mac", ""), nonce)
-        send_json(conn, Dict("ok" => false, "error" => "authentication failed"))
-        println(log, "cookiehole: authentication failed; refused")
-        return
+    req isa AbstractDict || return refuse(conn, log, "malformed request")
+    if get(req, "proto", nothing) != PROTO
+        return refuse(conn, log, "protocol version mismatch")
+    end
+    nc_hex  = get(req, "nonce", nothing)
+    domain  = get(req, "domain", nothing)
+    persist = get(req, "persist", nothing)
+    if !(nc_hex isa AbstractString && length(nc_hex) == 64 &&
+            all(isxdigit, nc_hex))
+        return refuse(conn, log, "malformed nonce")
+    end
+    if !(domain isa AbstractString && persist isa Bool)
+        return refuse(conn, log, "malformed request")
     end
 
-    want    = as_domain_vec(get(req, "domain", String[]))
-    persist = get(req, "persist", true) === true
+    keys = derive_keys(secret, ns, hex2bytes(nc_hex))
+    if !verify_mac(get(req, "mac", ""), request_mac(keys, domain, persist))
+        return refuse(conn, log, "authentication failed")
+    end
 
     local cookies
     try
         found   = reader(browser; profile, domain = nothing, base)
-        cookies = select_cookies(found, allow, want)
+        cookies = select_cookies(found, allow, as_domain_vec(domain))
         persist && (cookies = persist_sessions(cookies, until))
     catch err
-        send_json(conn, Dict("ok" => false, "error" => sprint(showerror, err)))
-        println(log, "cookiehole: read error: ", err)
-        return
+        return refuse(conn, log, sprint(showerror, err))
     end
 
     payload = Vector{UInt8}(to_json([cookie_to_dict(c) for c in cookies]))
-    header  = Dict(
-        "ok" => true, "count" => length(cookies),
-        "mac" => mac_hex(key, vcat(nonce, payload))
-    )
-    send_json(conn, header)
-    send_frame(conn, payload)
+    sealed  = encrypt_payload(keys, payload)
+    send_json(conn, Dict(
+        "ok" => true, "iv" => bytes2hex(sealed.iv),
+        "mac" => bytes2hex(sealed.mac)
+    ))
+    send_frame(conn, sealed.ct)
     println(log, "cookiehole: sent ", length(cookies), " cookie(s)")
-    return
+
+    ack = try
+        read_ack(conn, keys)
+    catch err
+        err isa InterruptException && rethrow()
+        why = sprint(showerror, err)
+        println(log, "cookiehole: transfer not confirmed: ", why)
+        return nothing
+    end
+    if ack.dry_run
+        n = ack.written
+        println(log, "cookiehole: consumer dry run ($n cookie(s)); not counted")
+        return nothing
+    end
+    println(log, "cookiehole: consumer wrote ", ack.written, " cookie(s)")
+    return ack.written
 end
 
 #______________________________________________________________________________
@@ -933,18 +1352,39 @@ end
 """
     pull(browser = "brave"; kwargs...) -> Int
 
-Run the **consumer** side on machine B: connect to the source (through the SSH
-tunnel), authenticate, receive the cookies, and write them into `browser` with
-CookieMonster. Returns the number of cookies written (or that *would* be written
-under `dry_run`). Throws when the source refuses or the payload fails its MAC.
+Run the **consumer** side on machine B: connect to the source, authenticate,
+receive the cookies, and write them into `browser` with CookieMonster. Returns
+the number of cookies written (or that *would* be written under `dry_run`).
+Throws when the source refuses, speaks another protocol version, or the payload
+fails its MAC. The source is told the outcome in a final acknowledgement, MAC'd
+on success.
+
+There are two routes to the source:
+
+- **Direct** (no `broker`): connect to `host:port`, typically the end of an SSH
+  tunnel to the source's [`serve`](@ref).
+- **nsm** (`broker`): ask an [nsm](https://github.com/JBlaschke/nsm_rs) broker
+  for the address the source published under a key derived from the token, then
+  connect there. This route needs a token. If no source is published yet, keep
+  asking; if the address does not accept a connection (a source that left can
+  stay registered for up to ~25 s), ask again, until `timeout` seconds have
+  passed.
 
 Quit the browser on B before pulling: Chromium overwrites a direct database
-write from its in-memory store, so `write_cookies` refuses when the browser
-looks like it is running (override with `allow_running`).
+write from its in-memory store, so `pull` refuses, before any network activity,
+when the browser looks like it is running (override with `allow_running`; a
+`dry_run` skips the check).
 
 # Keyword arguments
-- `host` (`"127.0.0.1"`), `port` (`$DEFAULT_PORT`): the tunnel endpoint.
-- `token` (`nothing`): shared secret; must match the source's.
+- `host` (`"127.0.0.1"`), `port` (`$DEFAULT_PORT`): the tunnel endpoint (direct
+  route only).
+- `broker` (`nothing`): `"host:port"` of the nsm broker to claim through. It is
+  probed first, and `pull` fails at once if none answers.
+- `nsm` (`"nsm"`): the nsm binary to run.
+- `timeout` (`120`): seconds to wait for the source to be found and reachable
+  (nsm route only).
+- `token` (`nothing`): shared secret; must match the source's. See
+  [`token_key`](@ref) for the rules.
 - `domain` (`String[]`): the domains to request (comma-separated string or
   vector).
 - `persist` (`true`): ask the source to give session cookies a future expiry so
@@ -956,65 +1396,246 @@ looks like it is running (override with `allow_running`).
 - `writer` ([`default_writer`](@ref)): the cookie writer, called as
   `writer(browser, cookies; profile, base, allow_running, backup)`; an
   injection point for testing.
+- `running` ([`default_running`](@ref)): the browser-running check, called as
+  `running(browser; base)`; an injection point for testing.
 - `log` (`stderr`): where progress lines go.
 
 # Example
 ```julia
 using CookieHole
 pull("brave"; token = ENV["COOKIEHOLE_TOKEN"], domain = "example.com")
+pull(
+    "brave"; token = ENV["COOKIEHOLE_TOKEN"], domain = "example.com",
+    broker = "192.0.2.7:9778"
+)
 ```
 """
 function pull(
             browser::AbstractString = "brave";
             host::AbstractString = "127.0.0.1", port::Integer = DEFAULT_PORT,
+            broker::Union{Nothing,AbstractString} = nothing,
+            nsm::AbstractString = "nsm", timeout::Real = 120,
             token = nothing, domain = String[], persist::Bool = true,
             profile = "Default", base = nothing, allow_running::Bool = false,
             backup::Bool = true, dry_run::Bool = false,
-            writer = default_writer, log::IO = stderr
+            writer = default_writer, running = default_running, log::IO = stderr
         )
-    key  = token_key(token)
-    want = as_domain_vec(domain)
-    conn = connect(host, port)
+    secret = token_key(token)
+    want   = as_domain_vec(domain)
+    if broker !== nothing && isempty(secret)
+        throw(ArgumentError(
+            "the nsm route needs a token: its rendezvous key derives from it"
+        ))
+    end
+    if !(allow_running || dry_run) && running(browser; base)
+        error("quit $browser on this machine first (or pass --allow-running)")
+    end
+    session(conn) = pull_over(
+        conn, browser, secret, want, persist, profile, base,
+        allow_running, backup, dry_run, writer, log
+    )
+    if broker === nothing
+        conn = connect(host, port)
+        try
+            return session(conn)
+        finally
+            close(conn)
+        end
+    end
+    return pull_via_broker(
+        session, broker, rendezvous_key(token), nsm, timeout, log
+    )
+end
+
+"""
+    connect_within(host, port, seconds) -> TCPSocket
+
+Connect to `host:port`, giving up after `seconds`: an unreachable host can leave
+`connect` hanging for minutes, so it runs in a task that is abandoned (and its
+socket closed, should it connect late) at the deadline. Throws the connection
+error, or a timeout error.
+"""
+function connect_within(host::AbstractString, port::Integer, seconds::Real)
+    sock      = Ref{Any}(nothing)
+    abandoned = Ref(false)
+    task      = @async try
+        conn   = connect(host, port)
+        sock[] = conn
+        if abandoned[]
+            close(conn)
+            error("abandoned")
+        end
+        return conn
+    catch err
+        return err
+    end
+    done = timedwait(() -> istaskdone(task), Float64(seconds); pollint = 0.02)
+    if done != :ok
+        abandoned[] = true
+        sock[] === nothing || close(sock[])
+        error("no connection to $host:$port within $seconds s")
+    end
+    result = fetch(task)
+    result isa Exception && throw(result)
+    return result
+end
+
+"""
+    pull_via_broker(session, broker, key, nsm, timeout, log) -> Int
+
+The nsm route of [`pull`](@ref): probe `broker`, [`claim`](@ref) the source
+published under `key`, connect to it (each attempt within
+[`CONNECT_TIMEOUT`](@ref) seconds) and return `session(conn)`. When the
+connection fails, the registration was probably a dead one that nsm has not
+dropped yet: stop the claim, wait [`RETRY_DELAY`](@ref) seconds and claim again,
+until `timeout` seconds in all have passed. Errors from `session` are not
+retried. The claim is stopped on every way out.
+"""
+function pull_via_broker(session, broker, key, nsm, timeout, log)
+    local_ip = probe_broker(broker)
+    expires  = time() + timeout
+    failure  = ""
+    while true
+        cl = nothing
+        try
+            host, port, cl = try
+                claim(
+                    broker, key, local_ip;
+                    nsm, timeout = max(0, expires - time())
+                )
+            catch err
+                err isa InterruptException && rethrow()
+                isempty(failure) && rethrow()
+                error(
+                    sprint(showerror, err),
+                    " (the earlier address failed: $failure)"
+                )
+            end
+            println(
+                log, "cookiehole: nsm broker $broker gave ",
+                join_hostport(host, port)
+            )
+            conn = try
+                connect_within(host, port, CONNECT_TIMEOUT)
+            catch err
+                err isa InterruptException && rethrow()
+                failure = sprint(showerror, err)
+                nothing
+            end
+            if conn !== nothing
+                try
+                    return session(conn)
+                finally
+                    close(conn)
+                end
+            end
+        finally
+            cl === nothing || stop!(cl)
+        end
+        if time() + RETRY_DELAY >= expires
+            error(
+                "could not reach the source published at $broker within ",
+                "$timeout s (last error: $failure)"
+            )
+        end
+        println(log, "cookiehole: connection failed ($failure); asking again")
+        flush(log)
+        sleep(RETRY_DELAY)
+    end
+end
+
+"""
+    pull_over(
+        conn, browser, secret, want, persist, profile, base,
+        allow_running, backup, dry_run, writer, log
+    ) -> Int
+
+Run the consumer's half of protocol v2 on a connected `conn` (see
+[`serve_connection`](@ref) for the source's half): check the source's protocol
+version, send the request with its MAC, verify the payload's MAC before
+decrypting it, then list (`dry_run`) or write the cookies and send the final
+acknowledgement. Returns the number of cookies written (or listed). When
+receiving, decrypting or writing fails, a failure acknowledgement is sent and
+the error is rethrown. Does not close `conn` and does not check whether the
+browser is running; [`pull`](@ref) does both.
+"""
+function pull_over(
+            conn, browser, secret, want, persist, profile, base,
+            allow_running, backup, dry_run, writer, log
+        )
+    challenge = recv_json(conn)
+    challenge isa AbstractDict || error("malformed challenge from source")
+    if get(challenge, "ok", true) === false
+        error("source refused: ", get(challenge, "error", "unknown error"))
+    end
+    theirs = get(challenge, "proto", "unknown")
+    if theirs != PROTO
+        error(
+            "source speaks protocol $theirs, this cookiehole speaks $PROTO; ",
+            "update both sides"
+        )
+    end
+    ns_hex = get(challenge, "nonce", nothing)
+    if !(ns_hex isa AbstractString && length(ns_hex) == 64 &&
+            all(isxdigit, ns_hex))
+        error("source sent a malformed nonce")
+    end
+    ns = hex2bytes(ns_hex)
+    nc = random_nonce()
+
+    keys   = derive_keys(secret, ns, nc)
+    domain = join(want, ",")
+    send_json(conn, Dict(
+        "proto" => PROTO, "nonce" => bytes2hex(nc), "domain" => domain,
+        "persist" => persist,
+        "mac" => bytes2hex(request_mac(keys, domain, persist))
+    ))
+
+    header = recv_json(conn)
+    header isa AbstractDict || error("malformed response from source")
+    if get(header, "ok", false) !== true
+        error("source refused: ", get(header, "error", "unknown error"))
+    end
+    iv_hex = get(header, "iv", nothing)
+    iv_hex isa AbstractString || error("source sent no iv")
+    iv = try
+        hex2bytes(iv_hex)
+    catch
+        error("source sent a malformed iv")
+    end
+    ct = recv_frame(conn)
+
+    local written
     try
-        challenge = recv_json(conn)
-        challenge isa AbstractDict || error("malformed challenge from source")
-        haskey(challenge, "nonce") || error("source sent no nonce")
-        nonce = hex2bytes(String(challenge["nonce"]))
-
-        request = Dict(
-            "mac" => mac_hex(key, nonce), "domain" => join(want, ","),
-            "persist" => persist
-        )
-        send_json(conn, request)
-
-        header = recv_json(conn)
-        header isa AbstractDict || error("malformed response from source")
-        if get(header, "ok", false) !== true
-            error("source refused: ", get(header, "error", "unknown error"))
-        end
-
-        payload = recv_frame(conn)
-        if !authenticated(key, get(header, "mac", ""), vcat(nonce, payload))
-            error("response authentication failed (payload MAC mismatch)")
-        end
-
+        payload = decrypt_payload(keys, iv, ct, get(header, "mac", ""))
         cookies = cookies_from_json(String(payload))
-        n       = length(cookies)
         if dry_run
-            println(log, "cookiehole: would write $n cookie(s):")
+            written = length(cookies)
+            println(log, "cookiehole: would write $written cookie(s):")
             for c in cookies
                 expiry = c.expires === nothing ? "session" : string(c.expires)
                 println(log, "  ", c.host, "\t", c.name, "\t", expiry)
             end
-            return n
+        else
+            written = Int(writer(
+                browser, cookies; profile, base, allow_running, backup
+            ))
+            println(log, "cookiehole: wrote $written cookie(s) to $browser")
         end
-
-        written = writer(browser, cookies; profile, base, allow_running, backup)
-        println(log, "cookiehole: wrote $written cookie(s) to $browser")
-        return written
-    finally
-        close(conn)
+    catch err
+        failure = Dict("ok" => false, "error" => sprint(showerror, err))
+        try
+            send_json(conn, failure)
+        catch
+        end
+        rethrow()
     end
+
+    send_json(conn, Dict(
+        "ok" => true, "written" => written, "dry_run" => dry_run,
+        "mac" => bytes2hex(ack_mac(keys, written, dry_run))
+    ))
+    return written
 end
 
 end # module CookieHole
