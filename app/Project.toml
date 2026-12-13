@@ -16,7 +16,7 @@ CookieMonster = {url = "https://github.com/JBlaschke/CookieMonster.jl", rev = "v
 
 [compat]
 Comonicon = "1.0.8"
-CookieHole = "0.1"
+CookieHole = "0.2"
 CookieMonster = "0.2"
 Dates = "1.11"
 PackageCompiler = "2.4.1"
